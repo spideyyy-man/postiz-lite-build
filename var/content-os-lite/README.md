@@ -1,0 +1,12 @@
+# Experimental Content OS Lite runtime
+- Preserves original startup, nginx and source files. Use separate build/deployment.
+- Headless runs backend, orchestrator, one nginx worker. Full adds Next.js.
+- Avoids pnpm/dotenv/PM2 runtime wrappers. Environment is supplied by Compose.
+- Requires fresh isolated database schema initialization and verification BEFORE runtime opt-in. No automatic db push or data-loss acceptance. CONTENT_OS_LITE_SCHEMA_READY is an explicit operator gate, not a schema check.
+- No authentication/authorization bypass. Full profile required for normal account onboarding until headless OAuth/UI flows are tested.
+- Nginx retains original API proxy and upload protections. Headless returns 503 for root UI.
+- Direct process supervisor stops siblings if a required child exits. This is NOT a worker readiness probe.
+- Dockerfile.content-os-lite is a candidate only. Build uses original dependencies (including frontend install hooks); no package pruning yet. Check build context excludes .env, secrets, local data and .git before building. Use a fresh lab only.
+- Frontend build optional via CONTENT_OS_BUILD_FRONTEND=true; default headless. Source build may need substantial RAM; do not build on a memory-starved PC.
+- Required environment: CONTENT_OS_LITE_RUNTIME=true; CONTENT_OS_LITE_SCHEMA_READY=true (only after verified schema); CONTENT_OS_LITE=true; CONTENT_OS_LITE_QUEUES=linkedin (example); CONTENT_OS_LITE_MODE=headless or full; existing required Postiz DB/Redis/Temporal/JWT/URL environment.
+- Next: check startup dependencies and exact schema/Temporal search attributes; test API auth, upload headers, account onboarding, queue polling and mock recovery; measure RSS. No live accounts or external publishing.

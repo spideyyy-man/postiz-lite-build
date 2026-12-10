@@ -1,0 +1,17 @@
+import assert from 'node:assert/strict';
+import {EventEmitter} from 'node:events';
+import {runtimePlan,supervise} from './launch.mjs';
+const env=Object.fromEntries(['DATABASE_URL','REDIS_URL','TEMPORAL_ADDRESS','JWT_SECRET','MAIN_URL','FRONTEND_URL','NEXT_PUBLIC_BACKEND_URL'].map(k=>[k,'fixture']));
+Object.assign(env,{CONTENT_OS_LITE_RUNTIME:'true',CONTENT_OS_LITE_SCHEMA_READY:'true',CONTENT_OS_LITE:'true',CONTENT_OS_LITE_QUEUES:'linkedin'});
+const headless=runtimePlan(env);
+assert.deepEqual(headless.specs.map(s=>s.name),['backend','orchestrator','nginx']);
+assert.equal(headless.specs[0].cmd,process.execPath);
+assert(headless.specs[0].args[1].endsWith('main.js'));
+assert.deepEqual(runtimePlan({...env,CONTENT_OS_LITE_MODE:'full'},undefined,()=>'/fixture/next').specs.map(s=>s.name),['backend','orchestrator','frontend','nginx']);
+for(const x of [{CONTENT_OS_LITE_RUNTIME:'false'},{CONTENT_OS_LITE_SCHEMA_READY:'false'},{DATABASE_URL:''},{CONTENT_OS_LITE_QUEUES:''},{CONTENT_OS_LITE_MODE:'bad'}])assert.throws(()=>runtimePlan({...env,...x}));
+const children=[];let failed='';
+const done=supervise(headless.specs,{spawnChild(){const p=new EventEmitter();p.kill=signal=>{p.signal=signal;queueMicrotask(()=>p.emit('exit',0))};children.push(p);return p},onFailure:n=>failed=n});
+children[0].emit('exit',1);await done;
+assert.equal(failed,'backend');
+assert.equal(children[1].signal,'SIGTERM');assert.equal(children[2].signal,'SIGTERM');
+console.log('PASS: direct process plans, opt-in/schema gate, full/headless selection, failure stops sibling processes.');
