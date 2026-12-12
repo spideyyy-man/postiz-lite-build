@@ -19,6 +19,9 @@ RD = NET + "-redis"
 AP = NET + "-app"
 SC = NET + "-schema"
 APP_LIMIT = 2048
+PROFILE = os.environ.get("LITE_BENCH_PROFILE", "baseline")
+if PROFILE not in ("baseline", "node-memory"):
+    raise ValueError("Unknown benchmark profile")
 LABEL = "com.contentos.lite.v4-headless=" + TOKEN
 PG_LIMIT = 512
 TS_LIMIT = 1024
@@ -97,7 +100,7 @@ def report_logs():
 
 def main():
     result = {"environment": "GitHub-hosted Linux, synthetic fixtures", "status": "failed",
-              "app_image": APP, "app_limit_mib": APP_LIMIT, "schema_verified": False, "all_pollers_observed": False,
+              "app_image": APP, "app_limit_mib": APP_LIMIT, "profile": PROFILE, "schema_verified": False, "all_pollers_observed": False,
               "postgres_limit_mib": PG_LIMIT, "temporal_limit_mib": TS_LIMIT,
               "samples": [], "cleanup_verified": False, "workflow_recovery": False}
     env = os.environ.copy()
@@ -242,6 +245,10 @@ process.exit(r.status??1);
             "CONTENT_OS_LITE_MCP": "off", "CONTENT_OS_LITE_QUEUE_HEALTH": "true",
             "WORKER_CONCURRENCY_DIVIDER": "1",
         }
+        if PROFILE == "node-memory":
+            # Experiment only: old-space ceiling per Node process; not a total memory cap.
+            app_settings.update(NODE_OPTIONS="--max-old-space-size=512", MALLOC_ARENA_MAX="2")
+        result["tuning"] = {k:app_settings[k] for k in ("NODE_OPTIONS", "MALLOC_ARENA_MAX") if k in app_settings}
         args = ["run", "-d", "--name", AP, "--label", LABEL, "--network", NET,
                 "--network-alias", "postiz", "--pull=never", "--restart=no", "--init",
                 "--memory", str(APP_LIMIT)+"m", "--memory-swap", str(APP_LIMIT)+"m", "--cpus", "2",
@@ -280,10 +287,39 @@ process.exit(r.status??1);
         result["all_pollers_observed"] = True
         result["poller_count"] = 36
         stage = "sample"
-        for _ in range(5):
-            result["samples"].append({"postgres": stats(PG), "temporal": stats(TS),
-                                      "redis": stats(RD), "headless_app": stats(AP)})
-            time.sleep(2)
+        # Compare identical workloads and limits for the baseline and tuned profile.
+        started = time.monotonic()
+        for _ in range(12):
+            row = {"elapsed_seconds": round(time.monotonic()-started, 2),
+                   "postgres": stats(PG), "temporal": stats(TS),
+                   "redis": stats(RD), "headless_app": stats(AP)}
+            result["samples"].append(row)
+            time.sleep(5)
+        result["sampling_seconds"] = round(time.monotonic()-started, 2)
+        def mib(value):
+            amount = value.split(" / ")[0].strip().removesuffix("iB")
+            # Docker renders units as KiB, MiB or GiB.
+            scale = {"K": 1/1024, "M": 1, "G": 1024}
+            return float(amount[:-1]) * scale[amount[-1]]
+        totals = [sum(mib(row[k]["memory"]) for k in ("postgres","temporal","redis","headless_app"))
+                  for row in result["samples"]]
+        result["memory_summary_mib"] = {"mean": round(sum(totals)/len(totals), 2),
+                                         "maximum_sample": round(max(totals), 2),
+                                         "last": round(totals[-1], 2),
+                                         "last_six_mean": round(sum(totals[-6:])/6, 2)}
+        top = docker("top", AP, "-eo", "pid,comm,rss", check=False)
+        if top.returncode == 0:
+            result["process_rss_snapshot_kib"] = top.stdout.strip()
+        peak = docker("exec", AP, "cat", "/sys/fs/cgroup/memory.peak", check=False)
+        if peak.returncode == 0 and peak.stdout.strip().isdigit():
+            result["app_cgroup_peak_mib"] = round(int(peak.stdout.strip())/1048576, 2)
+        stage = "post_sample_health"
+        wait_ready(http_command(5000, "/api/docs-json", 200),
+                   lambda out: bool(json.loads(out).get("paths")), seconds=30)
+        wait_ready(http_command(3002, "/health/status", 200),
+                   lambda out: json.loads(out).get("status") == "ok", seconds=30)
+        wait_ready(http_command(3002, "/health/queues", 200), pollers_ready, seconds=90)
+        result["post_sample_health_verified"] = True
         result["workflow_recovery"] = None  # Separately verified by the Temporal benchmark.
         result["status"] = "passed"
     except Exception as exc:
