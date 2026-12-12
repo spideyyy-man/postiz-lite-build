@@ -70,8 +70,11 @@ def stats(name):
     return {"memory": row["MemUsage"], "cpu": row["CPUPerc"]}
 
 def cli(*args, check=True, timeout=15):
-    return docker("exec", TS, "temporal", *args, "--address", ADDRESS,
-                  check=check, timeout=timeout)
+    p = docker("exec", TS, "temporal", *args, "--address", ADDRESS,
+               check=False, timeout=timeout)
+    if check and p.returncode:
+        raise RuntimeError("Temporal CLI " + " ".join(args[:2]) + ": " + redact((p.stderr + "\n" + p.stdout).strip())[-1600:])
+    return p
 
 def report_logs():
     # Diagnostics only: no raw container logs or environment in artifacts.
@@ -146,9 +149,27 @@ def main():
                     "--namespace", "default", "--address", ADDRESS], lambda out: True)
         stage = "durable_fixture"
         wid = "lite-v4-fixture-" + TOKEN
-        cli("workflow", "start", "--namespace", "default", "--workflow-id", wid,
-            "--type", "LiteV4Fixture", "--task-queue", "lite-v4-fixture", "--execution-timeout", "10m")
+        # Namespace registration can precede frontend cache propagation.
+        # A fixed workflow ID avoids creating multiple fixtures during retry.
+        start_args = ("workflow", "start", "--namespace", "default", "--workflow-id", wid,
+                      "--type", "LiteV4Fixture", "--task-queue", "lite-v4-fixture",
+                      "--execution-timeout", "10m")
+        deadline = time.monotonic() + 90
+        while True:
+            p = cli(*start_args, check=False)
+            if p.returncode == 0:
+                break
+            detail = redact((p.stderr + "\n" + p.stdout).strip())
+            lower = detail.lower()
+            if "already" in lower and "start" in lower:
+                cli("workflow", "describe", "--namespace", "default", "--workflow-id", wid)
+                break
+            transient = ("namespace" in lower and ("not found" in lower or "not ready" in lower))
+            if not transient or time.monotonic() >= deadline:
+                raise RuntimeError("Workflow start failed: " + detail[-1600:])
+            time.sleep(3)
         cli("workflow", "describe", "--namespace", "default", "--workflow-id", wid)
+        result["fixture_created"] = True
         stage = "sample"
         for _ in range(5):
             result["samples"].append({"postgres": stats(PG), "temporal": stats(TS)})
