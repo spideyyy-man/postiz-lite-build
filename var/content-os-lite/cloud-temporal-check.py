@@ -16,6 +16,13 @@ TS = NET + "-server"
 LABEL = "com.contentos.lite.v4-temporal=" + TOKEN
 PG_LIMIT = 512
 TS_LIMIT = 1024
+ADDRESS = "temporal:7233"
+SYNTHETIC_SECRETS = []
+
+def redact(text):
+    for secret in SYNTHETIC_SECRETS:
+        text = text.replace(secret, "[REDACTED]")
+    return text
 
 def docker(*args, env=None, input=None, timeout=30, check=True):
     p = subprocess.run(["docker", *args], capture_output=True, text=True,
@@ -46,19 +53,24 @@ def pull(ref):
 
 def wait_ready(command, predicate, seconds=120):
     start = time.monotonic()
+    last = "No probe result"
     while time.monotonic() - start < seconds:
-        p = docker(*command, check=False, timeout=10)
-        if p.returncode == 0 and predicate(p.stdout):
-            return round(time.monotonic() - start, 2)
+        try:
+            p = docker(*command, check=False, timeout=10)
+            if p.returncode == 0 and predicate(p.stdout):
+                return round(time.monotonic() - start, 2)
+            last = f"exit={p.returncode}: " + redact((p.stderr + "\n" + p.stdout).strip())[-1200:]
+        except subprocess.TimeoutExpired:
+            last = "Probe exceeded 10 seconds"
         time.sleep(2)
-    raise RuntimeError("Readiness timeout: " + command[2])
+    raise RuntimeError("Readiness timeout: " + command[2] + "; last probe: " + last)
 
 def stats(name):
     row = json.loads(docker("stats", "--no-stream", "--format", "{{json .}}", name).stdout)
     return {"memory": row["MemUsage"], "cpu": row["CPUPerc"]}
 
 def cli(*args, check=True, timeout=15):
-    return docker("exec", TS, "temporal", *args, "--address", "127.0.0.1:7233",
+    return docker("exec", TS, "temporal", *args, "--address", ADDRESS,
                   check=check, timeout=timeout)
 
 def report_logs():
@@ -78,6 +90,7 @@ def main():
     env["POSTGRES_PASSWORD"] = secrets.token_hex(24)
     env["POSTGRES_PWD"] = secrets.token_hex(24)
     env["PGPASSWORD"] = env["POSTGRES_PASSWORD"]
+    SYNTHETIC_SECRETS.extend([env["POSTGRES_PASSWORD"], env["POSTGRES_PWD"]])
     made_network = False
     stage = "pull"
     try:
@@ -105,6 +118,16 @@ def main():
                "REVOKE CONNECT ON DATABASE lite_visibility FROM PUBLIC;\n")
         docker("exec", "-i", PG, "psql", "-U", "lite_admin", "-d", "postgres",
                "-v", "ON_ERROR_STOP=1", input=sql)
+        stage = "database_role_connectivity"
+        role_env = env.copy()
+        role_env["PGPASSWORD"] = env["POSTGRES_PWD"]
+        for database in ("lite_temporal", "lite_visibility"):
+            probe = docker("exec", "-e", "PGPASSWORD", PG, "psql", "-h", "postgres",
+                           "-U", "lite_temporal", "-d", database, "-Atqc", "SELECT current_user",
+                           env=role_env)
+            if probe.stdout.strip() != "lite_temporal":
+                raise RuntimeError("Unexpected database role")
+        result["database_role_connectivity"] = True
         stage = "temporal"
         docker("run", "-d", "--name", TS, "--label", LABEL, "--network", NET,
                "--network-alias", "temporal", "--pull=never", "--restart=no",
@@ -113,14 +136,14 @@ def main():
                "-e", "POSTGRES_SEEDS=postgres", "-e", "POSTGRES_USER=lite_temporal",
                "-e", "POSTGRES_PWD", "-e", "DBNAME=lite_temporal", "-e", "VISIBILITY_DBNAME=lite_visibility",
                "-e", "SKIP_DB_CREATE=true", "-e", "ENABLE_ES=false", "-e", "DEFAULT_NAMESPACE=default",
-               "-e", "TEMPORAL_ADDRESS=127.0.0.1:7233",
+               "-e", "TEMPORAL_ADDRESS=" + ADDRESS, "-e", "TEMPORAL_CLI_ADDRESS=" + ADDRESS,
                TEMPORAL, env=env)
         result["temporal_ready_seconds"] = wait_ready(
-            ["exec", TS, "temporal", "operator", "cluster", "health", "--address", "127.0.0.1:7233"],
-            lambda out: True, seconds=180)
+            ["exec", TS, "temporal", "operator", "cluster", "health", "--address", ADDRESS],
+            lambda out: "SERVING" in out and "NOT_SERVING" not in out, seconds=180)
         stage = "namespace"
         wait_ready(["exec", TS, "temporal", "operator", "namespace", "describe",
-                    "--namespace", "default", "--address", "127.0.0.1:7233"], lambda out: True)
+                    "--namespace", "default", "--address", ADDRESS], lambda out: True)
         stage = "durable_fixture"
         wid = "lite-v4-fixture-" + TOKEN
         cli("workflow", "start", "--namespace", "default", "--workflow-id", wid,
@@ -132,8 +155,8 @@ def main():
             time.sleep(2)
         stage = "restart_recovery"
         docker("restart", "--time", "15", TS, timeout=60)
-        wait_ready(["exec", TS, "temporal", "operator", "cluster", "health", "--address", "127.0.0.1:7233"],
-                   lambda out: True, seconds=180)
+        wait_ready(["exec", TS, "temporal", "operator", "cluster", "health", "--address", ADDRESS],
+                   lambda out: "SERVING" in out and "NOT_SERVING" not in out, seconds=180)
         cli("workflow", "describe", "--namespace", "default", "--workflow-id", wid)
         result["workflow_recovery"] = True
         cli("workflow", "terminate", "--namespace", "default", "--workflow-id", wid,
@@ -141,8 +164,15 @@ def main():
         result["status"] = "passed"
     except Exception as exc:
         result["failed_stage"] = stage
-        result["error"] = type(exc).__name__ + ": " + str(exc)
+        result["error"] = type(exc).__name__ + ": " + redact(str(exc))
         result["container_states"] = list(report_logs())
+        result["diagnostics"] = {}
+        for name in (PG, TS):
+            p = docker("logs", "--tail", "40", name, check=False)
+            if p.returncode == 0:
+                result["diagnostics"][name] = redact((p.stdout + "\n" + p.stderr))[-6000:]
+        p = docker("exec", TS, "temporal", "--version", check=False)
+        result["temporal_cli"] = redact((p.stdout + "\n" + p.stderr).strip())[-500:]
     finally:
         clean = True
         for name in (TS, PG):
