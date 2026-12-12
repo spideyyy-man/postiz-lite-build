@@ -26,6 +26,27 @@ SPECS = {
         "read_expected": "42",
     },
 }
+def canonical_digest(ref):
+    repo, sep, digest = ref.rpartition("@")
+    if not sep or not digest.startswith("sha256:") or len(digest) != 71:
+        raise ValueError("Invalid digest reference")
+    last = repo.rsplit("/", 1)[-1]
+    if ":" in last:
+        repo = repo[:repo.rfind(":")]
+    first = repo.split("/", 1)[0]
+    if "/" not in repo or ("." not in first and ":" not in first and first != "localhost"):
+        repo = "docker.io/" + repo
+    if repo.startswith("index.docker.io/"):
+        repo = "docker.io/" + repo[len("index.docker.io/"):]
+    if repo.startswith("docker.io/") and repo.count("/") == 1:
+        repo = "docker.io/library/" + repo[len("docker.io/"):]
+    return repo, digest
+
+def verified_image(ref, image):
+    expected = canonical_digest(ref)
+    return (image.get("Os") == "linux" and image.get("Architecture") == "amd64"
+            and any(canonical_digest(r) == expected for r in image.get("RepoDigests", [])))
+
 def docker(*args, env=None, timeout=30, check=True):
     p = subprocess.run(["docker", *args], capture_output=True, text=True, env=env, timeout=timeout)
     if check and p.returncode:
@@ -42,7 +63,8 @@ def check_service(service, spec):
     try:
         docker("pull", "--platform", "linux/amd64", spec["image"], timeout=300)
         image = json.loads(docker("image", "inspect", spec["image"]).stdout)[0]
-        assert spec["image"] in image["RepoDigests"] and image["Os"] == "linux" and image["Architecture"] == "amd64"
+        if not verified_image(spec["image"], image):
+            raise RuntimeError("Pinned image identity mismatch: " + str(image.get("RepoDigests", [])))
         args = ["run", "--detach", "--rm", "--pull=never", "--name", name,
                 "--label", "com.contentos.lite.v4-ci=true", "--network", "none", "--restart=no",
                 "--memory", f"{spec['memory']}m", "--memory-swap", f"{spec['memory']}m",
