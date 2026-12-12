@@ -41,6 +41,38 @@ Promotion criteria:
   useful measured advantage and passes the same checks. Neither is approved
   for production solely on the basis of these smoke tests.
 
+## Completed candidate comparison
+
+Run 48979841649 passed both variants, with the same actual Postiz maintenance
+fixture, all 36 queue/type observations, post-fixture health and volume cleanup.
+
+| Profile | Mean MiB | Last six mean MiB | Last MiB | Maximum sampled MiB | Application cgroup peak MiB |
+|---|---:|---:|---:|---:|---:|
+| 512 MiB heap, disk PG | 1063.48 | 1047.09 | 1048.77 | 1219.16 | 1010.79 |
+| 384 MiB heap, disk PG | 1020.41 | 1021.51 | 1023.51 | 1059.87 | 868.76 |
+
+The 384 MiB candidate meets the defined late-sample mean target of 1024 MiB
+in this short cloud test, not a continuous or production memory ceiling.
+Its post-fixture sample is approximately 1037.62 MiB; the sampled maximum
+also exceeded the target. The heap cap is per Node process, not total RAM.
+Compared with baseline run 48978496084, mean RAM is 13.94% lower.
+Candidate selection: 384 MiB is the lower-memory candidate for further
+validation; 512 MiB remains the conservative comparison and fallback.
+No production profile has been approved.
+
+## Recovery evidence
+
+Run 48980343185 passed actual application restart on the baseline:
+- Pending maintenance workflow history and run identity preserved.
+- Fresh database-backed activity and durable timer executed after restart.
+- Backend, proxy and 36 queue/type checks passed after restart.
+- Application restart readiness: 11.79 seconds.
+- No publishing records were created; cleanup passed.
+
+Run 48982854706 repeats this acceptance suite for both disk-backed optimized
+profiles. Results are pending. Timer expiration, production publishing,
+high-load stability and local host overhead are still unverified.
+
 ## Local rollout gates (not yet executed)
 
 - Synchronize the local snapshot without overwriting uncommitted work.
