@@ -446,6 +446,40 @@ main().catch(e=>{console.error(e.message);process.exitCode=1});
         result["new_worker_execution_after_restart"] = True
         result["workflow_recovery"] = True
         result["recovery_scope"] = "Application restart with preserved pending timer and fresh worker execution; timer expiration and production publish not tested"
+        stage = "public_api_contract"
+        # The actual public integration route, using one disposable organization
+        # and a random lab-only API key. No external account, user or post.
+        fixture_org = "lite-fixture-" + TOKEN
+        fixture_key = secrets.token_hex(32)
+        SYNTHETIC_SECRETS.append(fixture_key)
+        app_sql("""INSERT INTO "Organization" ("id","name","apiKey","updatedAt")
+                   VALUES ('"""+fixture_org+"','Synthetic API fixture','"+fixture_key+"',CURRENT_TIMESTAMP)")
+        api_env = env.copy()
+        api_env["LITE_FIXTURE_API_KEY"] = fixture_key
+        api_js = r"""
+const assert=require('node:assert/strict');
+async function main(){
+  const url='http://127.0.0.1:5000/api/public/v1/integrations';
+  const get=async key=>fetch(url,{headers:key?{authorization:key}:{},redirect:'error',signal:AbortSignal.timeout(8000)});
+  assert.equal((await get()).status,401);
+  assert.equal((await get('invalid-fixture-key')).status,401);
+  const ok=await get(process.env.LITE_FIXTURE_API_KEY);
+  assert.equal(ok.status,200);
+  assert.deepEqual(await ok.json(),[]);
+  console.log(JSON.stringify({missing_key_rejected:true,invalid_key_rejected:true,valid_key_channel_list:true}));
+}
+main().catch(e=>{console.error(e.message);process.exitCode=1});
+"""
+        try:
+            p = docker("exec", "-e", "LITE_FIXTURE_API_KEY", AP, "node", "-e", api_js, env=api_env, timeout=40, check=False)
+            if p.returncode:
+                raise RuntimeError("Public API contract: " + redact((p.stderr+"\n"+p.stdout).strip())[-2500:])
+            result["public_api_contract"] = json.loads(p.stdout.strip().splitlines()[-1])
+        finally:
+            app_sql("""DELETE FROM "Organization" WHERE "id"='"""+fixture_org+"'")
+        if any(app_sql('SELECT count(*) FROM "'+table+'"') != "0" for table in ("Post","Integration","Organization","User")):
+            raise RuntimeError("Public API fixture did not restore empty database")
+        result["api_fixture_cleanup_verified"] = True
         result["status"] = "passed"
     except Exception as exc:
         result["failed_stage"] = stage
