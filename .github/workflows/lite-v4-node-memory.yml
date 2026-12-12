@@ -1,0 +1,37 @@
+name: Postiz Lite V4 Node memory experiment
+on:
+  push:
+    branches: [lite-v4-infra-bench]
+    paths:
+      - '.github/workflows/lite-v4-node-memory.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: read
+jobs:
+  headless:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate benchmark syntax
+        run: python3 -m py_compile var/content-os-lite/cloud-headless-check.py
+      - name: Authenticate to read pinned application image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Test memory-tuned headless runtime
+        env:
+          LITE_BENCH_PROFILE: node-memory
+        run: python3 var/content-os-lite/cloud-headless-check.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lite-v4-node-memory-results
+          path: lite-v4-headless-results.json
+          retention-days: 7
+      - name: Clear registry login
+        if: always()
+        run: docker logout ghcr.io
