@@ -69,9 +69,21 @@ Run 48980343185 passed actual application restart on the baseline:
 - Application restart readiness: 11.79 seconds.
 - No publishing records were created; cleanup passed.
 
-Run 48982854706 repeats this acceptance suite for both disk-backed optimized
-profiles. Results are pending. Timer expiration, production publishing,
-high-load stability and local host overhead are still unverified.
+Run 48982854706 passed both optimized profiles, including all 36 queue/type
+observations, real worker activity, preserved pending history, fresh activity
+after restart and isolated volume cleanup.
+
+| Profile | Mean MiB | Late mean MiB | Sample max MiB | Restart readiness |
+|---|---:|---:|---:|---:|
+| 384 MiB | 1025.60 | 1025.82 | 1071.01 | 12.57 s |
+| 512 MiB | 1050.70 | 1048.44 | 1135.52 | 12.16 s |
+
+The 384 MiB profile remains the lower-memory candidate, but the repeated
+late mean exceeded the 1024 MiB target by 1.82 MiB. Do not claim consistent
+sub-1 GiB memory or production approval. Timer expiration, production
+publishing, high-load stability and local host overhead remain unverified.
+The 512 MiB profile is the conservative fallback. Local deployment stays
+gated; routine development and synthetic tests run in GitHub Actions.
 
 ## Local rollout gates (not yet executed)
 
