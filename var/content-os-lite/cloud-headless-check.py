@@ -157,6 +157,7 @@ def main():
                "-e", "POSTGRES_SEEDS=postgres", "-e", "POSTGRES_USER=lite_temporal",
                "-e", "POSTGRES_PWD", "-e", "DBNAME=lite_temporal", "-e", "VISIBILITY_DBNAME=lite_visibility",
                "-e", "SKIP_DB_CREATE=true", "-e", "ENABLE_ES=false", "-e", "DEFAULT_NAMESPACE=default",
+               "-e", "SKIP_ADD_CUSTOM_SEARCH_ATTRIBUTES=true",
                "-e", "TEMPORAL_ADDRESS=" + ADDRESS, "-e", "TEMPORAL_CLI_ADDRESS=" + ADDRESS,
                TEMPORAL, env=env)
         result["temporal_ready_seconds"] = wait_ready(
@@ -165,6 +166,26 @@ def main():
         stage = "namespace"
         wait_ready(["exec", TS, "temporal", "operator", "namespace", "describe",
                     "--namespace", "default", "--address", ADDRESS], lambda out: True)
+        stage = "search_attribute_preflight"
+        # SQL visibility has three Text slots. Auto-setup's demonstration fields
+        # consume two of them. Skip those on this fresh disposable namespace.
+        listing = ["exec", TS, "temporal", "operator", "search-attribute", "list",
+                   "--namespace", "default", "--address", ADDRESS]
+        wait_ready(listing, lambda out: True, seconds=120)
+        initial = docker(*listing).stdout
+        if "CustomStringField" in initial or "CustomTextField" in initial:
+            raise RuntimeError("Unexpected demonstration search attributes in fresh namespace")
+        # Preserve the exact attribute names and Text type used by Postiz.
+        cli("operator", "search-attribute", "create", "--namespace", "default",
+            "--name", "organizationId", "--type", "Text",
+            "--name", "postId", "--type", "Text")
+        def required_attributes(out):
+            return all(any(name in line and "text" in line.lower() for line in out.splitlines())
+                       for name in ("organizationId", "postId"))
+        wait_ready(listing, required_attributes, seconds=120)
+        result["search_attributes_verified"] = True
+        result["search_attribute_names"] = ["organizationId", "postId"]
+        result["search_attribute_type"] = "Text"
         stage = "redis"
         docker("run", "-d", "--name", RD, "--label", LABEL, "--network", NET,
                "--network-alias", "redis", "--pull=never", "--restart=no",
