@@ -85,6 +85,29 @@ publishing, high-load stability and local host overhead remain unverified.
 The 512 MiB profile is the conservative fallback. Local deployment stays
 gated; routine development and synthetic tests run in GitHub Actions.
 
+## Actual Content OS connector acceptance
+
+Run 49009891810 (job 150746221994) passed on the 384 MiB disk-backed profile.
+The exact Auto-Post module at commit 698672e946880c750577cb2dfb9636fe2bd051e9
+was copied into the disposable app container. SHA-256:
+d820f662fd2dbab469c08f77ba01e1881df0bce2de7cc6d6ce17facd2a7544c1.
+
+- Valid API key returned the expected disabled synthetic channel.
+- Missing and invalid keys were rejected; the other organization's channel
+  was not returned.
+- The connector retained publishing=false. No external credentials or posts.
+- All 36 queue/type observations, actual worker recovery, fixture and
+  container/volume cleanup passed.
+- Mean RAM 1021.05 MiB; last six mean 1022.98 MiB; last sample 1024.66 MiB;
+  maximum sampled 1058.27 MiB. Restart readiness 12.56 seconds.
+- The earlier repeated test exceeded 1 GiB, so this remains approximately
+  a 1 GiB idle candidate, not a hard memory guarantee.
+
+Cross-repository runs in Auto-Post failed to retrieve the pinned GHCR image
+(manifest unknown). The passing test ran in the image-owning repository
+without modifying registry permissions. This is actual application-to-
+connector HTTP compatibility, not live social account or publishing proof.
+
 ## Local rollout gates (not yet executed)
 
 - Synchronize the local snapshot without overwriting uncommitted work.
