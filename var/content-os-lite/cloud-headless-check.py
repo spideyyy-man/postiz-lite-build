@@ -20,11 +20,11 @@ AP = NET + "-app"
 SC = NET + "-schema"
 APP_LIMIT = 2048
 PROFILE = os.environ.get("LITE_BENCH_PROFILE", "baseline")
-if PROFILE not in ("baseline", "node-memory", "node-memory-disk-pg"):
+if PROFILE not in ("baseline", "node-memory", "node-memory-disk-pg", "node-memory-384-disk-pg"):
     raise ValueError("Unknown benchmark profile")
 LABEL = "com.contentos.lite.v4-headless=" + TOKEN
 PG_VOLUME = NET + "-pgdata"
-DISK_PG = PROFILE == "node-memory-disk-pg"
+DISK_PG = PROFILE in ("node-memory-disk-pg", "node-memory-384-disk-pg")
 PG_LIMIT = 512
 TS_LIMIT = 1024
 ADDRESS = "temporal:7233"
@@ -256,9 +256,11 @@ process.exit(r.status??1);
             "CONTENT_OS_LITE_MCP": "off", "CONTENT_OS_LITE_QUEUE_HEALTH": "true",
             "WORKER_CONCURRENCY_DIVIDER": "1",
         }
-        if PROFILE in ("node-memory", "node-memory-disk-pg"):
+        if PROFILE != "baseline":
             # Experiment only: old-space ceiling per Node process; not a total memory cap.
-            app_settings.update(NODE_OPTIONS="--max-old-space-size=512", MALLOC_ARENA_MAX="2")
+            heap_mib = 384 if PROFILE == "node-memory-384-disk-pg" else 512
+            app_settings.update(NODE_OPTIONS=f"--max-old-space-size={heap_mib}", MALLOC_ARENA_MAX="2")
+            result["node_old_space_limit_mib"] = heap_mib
         result["tuning"] = {k:app_settings[k] for k in ("NODE_OPTIONS", "MALLOC_ARENA_MAX") if k in app_settings}
         args = ["run", "-d", "--name", AP, "--label", LABEL, "--network", NET,
                 "--network-alias", "postiz", "--pull=never", "--restart=no", "--init",
@@ -378,6 +380,11 @@ main().catch(e=>{console.error(e.message);process.exitCode=1});
             raise RuntimeError("Worker fixture unexpectedly modified publishing records")
         result["real_worker_fixture"] = fixture
         result["no_publishing_records_verified"] = True
+        stage = "post_fixture_health"
+        wait_ready(http_command(5000, "/api/docs-json", 200), lambda out: bool(json.loads(out).get("paths")), seconds=30)
+        wait_ready(http_command(3002, "/health/queues", 200), pollers_ready, seconds=90)
+        result["post_fixture_health_verified"] = True
+        result["post_fixture_resources"] = {k:stats(n) for k,n in (("headless_app",AP),("postgres",PG),("temporal",TS),("redis",RD))}
         result["workflow_recovery"] = None  # Separately verified by the Temporal benchmark.
         result["status"] = "passed"
     except Exception as exc:
