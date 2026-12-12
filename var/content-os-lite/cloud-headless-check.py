@@ -344,11 +344,12 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function main(){
   const connection=await Connection.connect({address:process.env.TEMPORAL_ADDRESS});
   const client=new Client({connection,namespace:process.env.TEMPORAL_NAMESPACE||'default'});
-  let handle;
+  let handle,verified=false;
+  const mode=process.argv[2]||"complete";
   try{
     handle=await client.workflow.start('missingPostWorkflow',{
       taskQueue:'main', workflowId:'lite-v4-worker-fixture-'+process.argv[1],
-      workflowExecutionTimeout:'5 minutes', args:[]
+      workflowExecutionTimeout:'10 minutes', args:[]
     });
     const deadline=Date.now()+60000;
     let activity=false,timer=false;
@@ -362,9 +363,10 @@ async function main(){
       await sleep(1500);
     }
     if(!activity||!timer)throw new Error('Postiz maintenance activity or durable timer not observed');
+    verified=true;
     console.log(JSON.stringify({activity_completed:true,durable_timer_started:true}));
   }finally{
-    try{if(handle)await handle.terminate('Disposable worker acceptance fixture complete')}
+    try{if(handle&&(!verified||mode!=='retain'))await handle.terminate('Disposable worker acceptance fixture complete')}
     finally{await connection.close()}
   }
 }
@@ -385,7 +387,65 @@ main().catch(e=>{console.error(e.message);process.exitCode=1});
         wait_ready(http_command(3002, "/health/queues", 200), pollers_ready, seconds=90)
         result["post_fixture_health_verified"] = True
         result["post_fixture_resources"] = {k:stats(n) for k,n in (("headless_app",AP),("postgres",PG),("temporal",TS),("redis",RD))}
-        result["workflow_recovery"] = None  # Separately verified by the Temporal benchmark.
+        stage = "application_restart_recovery"
+        # Preserve a real maintenance workflow across a restart, then verify
+        # history and prove a new workflow can execute on the restarted worker.
+        # This tests pending timer persistence, not firing its one-hour timer.
+        recovery_token = TOKEN + "-restart"
+        p = docker("exec", "-w", "/app", AP, "node", "-e", fixture_js, recovery_token, "retain", timeout=100, check=False)
+        if p.returncode:
+            raise RuntimeError("Recovery fixture setup: " + redact((p.stderr+"\\n"+p.stdout).strip())[-2500:])
+        recovery_js = r"""
+const {Connection, Client}=require('@temporalio/client');
+async function main(){
+  const connection=await Connection.connect({address:process.env.TEMPORAL_ADDRESS});
+  const client=new Client({connection,namespace:process.env.TEMPORAL_NAMESPACE||'default'});
+  const handle=client.workflow.getHandle('lite-v4-worker-fixture-'+process.argv[1]);
+  const mode=process.argv[2];
+  try{
+    const d=await handle.describe();
+    if(d.status.name!=='RUNNING')throw Error('Recovery fixture no longer running');
+    const events=(await handle.fetchHistory()).events||[];
+    const scheduled=events.find(e=>e.activityTaskScheduledEventAttributes?.activityType?.name==='searchForMissingThreeHoursPosts');
+    const completed=scheduled&&events.find(e=>e.activityTaskCompletedEventAttributes&&
+      String(e.activityTaskCompletedEventAttributes.scheduledEventId)===String(scheduled.eventId));
+    const timer=events.find(e=>e.timerStartedEventAttributes);
+    if(!completed||!timer)throw Error('Recovery history incomplete');
+    console.log(JSON.stringify({run_id:d.runId,activity_event:String(completed.eventId),timer_event:String(timer.eventId)}));
+  }finally{
+    try{if(mode==='finish')await handle.terminate('Disposable recovery fixture complete')}
+    finally{await connection.close()}
+  }
+}
+main().catch(e=>{console.error(e.message);process.exitCode=1});
+"""
+        def recovery_snapshot(mode):
+            p = docker("exec", "-w", "/app", AP, "node", "-e", recovery_js, recovery_token, mode, timeout=30, check=False)
+            if p.returncode:
+                raise RuntimeError("Recovery snapshot: " + redact((p.stderr+"\\n"+p.stdout).strip())[-2500:])
+            value = json.loads(p.stdout.strip().splitlines()[-1])
+            if not all(value.get(k) for k in ("run_id","activity_event","timer_event")):
+                raise RuntimeError("Missing recovery identity")
+            return value
+        before = recovery_snapshot("inspect")
+        restart_started = time.monotonic()
+        docker("restart", "--time", "20", AP, timeout=60)
+        wait_ready(http_command(5000, "/api/docs-json", 200), lambda out: bool(json.loads(out).get("paths")), seconds=180)
+        wait_ready(http_command(3002, "/health/status", 200), lambda out: json.loads(out).get("status") == "ok", seconds=120)
+        wait_ready(http_command(3002, "/health/queues", 200), pollers_ready, seconds=180)
+        after = recovery_snapshot("finish")
+        if before != after:
+            raise RuntimeError("Workflow identity or completed activity/timer changed after restart")
+        result["pending_workflow_history_preserved"] = True
+        result["application_restart_ready_seconds"] = round(time.monotonic()-restart_started, 2)
+        p = docker("exec", "-w", "/app", AP, "node", "-e", fixture_js, TOKEN+"-after-restart", timeout=100, check=False)
+        if p.returncode or json.loads(p.stdout.strip().splitlines()[-1]) != {"activity_completed": True, "durable_timer_started": True}:
+            raise RuntimeError("Fresh post-restart worker activity failed: " + redact((p.stderr+"\\n"+p.stdout).strip())[-2500:])
+        if any(app_sql('SELECT count(*) FROM "'+table+'"') != "0" for table in ("Post","Integration","Organization","User")):
+            raise RuntimeError("Restart fixture unexpectedly modified publishing records")
+        result["new_worker_execution_after_restart"] = True
+        result["workflow_recovery"] = True
+        result["recovery_scope"] = "Application restart with preserved pending timer and fresh worker execution; timer expiration and production publish not tested"
         result["status"] = "passed"
     except Exception as exc:
         result["failed_stage"] = stage
