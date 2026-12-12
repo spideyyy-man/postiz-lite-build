@@ -12,6 +12,10 @@ jobs:
   headless:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [node-memory-disk-pg, node-memory-384-disk-pg]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,12 +28,12 @@ jobs:
         run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: Test memory-tuned headless runtime
         env:
-          LITE_BENCH_PROFILE: node-memory-disk-pg
+          LITE_BENCH_PROFILE: ${{ matrix.profile }}
         run: python3 var/content-os-lite/cloud-headless-check.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: lite-v4-disk-pg-results
+          name: lite-v4-disk-pg-results-${{ matrix.profile }}
           path: lite-v4-headless-results.json
           retention-days: 7
       - name: Clear registry login
