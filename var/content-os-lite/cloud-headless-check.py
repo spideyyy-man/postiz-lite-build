@@ -475,7 +475,53 @@ main().catch(e=>{console.error(e.message);process.exitCode=1});
             if p.returncode:
                 raise RuntimeError("Public API contract: " + redact((p.stderr+"\n"+p.stdout).strip())[-2500:])
             result["public_api_contract"] = json.loads(p.stdout.strip().splitlines()[-1])
+            connector_path = os.environ.get("LITE_BENCH_CONNECTOR_PATH")
+            if connector_path:
+                stage = "actual_content_os_connector"
+                source = Path(connector_path).resolve(strict=True)
+                if not source.is_file() or source.name != "local-publishers.mjs":
+                    raise RuntimeError("Expected the checked-out Content OS connector module")
+                import hashlib
+                result["connector_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+                docker("cp", str(source), AP+":/tmp/content-os-local-publishers.mjs")
+                # Disabled channel records only; no valid provider token or posts.
+                other_org = fixture_org+"-other"
+                app_sql("""INSERT INTO "Organization" ("id","name","updatedAt")
+                           VALUES ('"""+other_org+"','Other synthetic organization',CURRENT_TIMESTAMP)")
+                for org, suffix in ((fixture_org,"visible"),(other_org,"hidden")):
+                    app_sql("""INSERT INTO "Integration"
+                        ("id","internalId","organizationId","name","providerIdentifier","type","token","disabled","updatedAt")
+                        VALUES ('"""+fixture_org+"-"+suffix+"','"+suffix+"','"+org+
+                        "','Synthetic "+suffix+"','linkedin','social','not-a-provider-token',true,CURRENT_TIMESTAMP)")
+                connector_js = r"""
+import assert from 'node:assert/strict';
+import {localPublishers} from '/tmp/content-os-local-publishers.mjs';
+const base='http://127.0.0.1:5000/api';
+const env={POSTIZ_BASE_URL:base,POSTIZ_API_KEY:process.env.LITE_FIXTURE_API_KEY};
+const client=localPublishers({env});
+const actual=await client.postizStatus();
+assert.equal(actual.state,'connected');
+assert.equal(actual.configured,true);
+assert.equal(actual.endpoint,base);
+assert.equal(actual.deployment,'custom-local');
+assert.equal(actual.publishing,false);
+assert.equal(actual.channels.length,1);
+assert.deepEqual(actual.channels[0],{id:process.env.LITE_FIXTURE_ORG+'-visible',name:'Synthetic visible',platform:'linkedin',disabled:true});
+assert.equal((await localPublishers({env:{...env,POSTIZ_API_KEY:'wrong'}}).postizStatus()).state,'unverified');
+assert.equal((await localPublishers({env:{POSTIZ_BASE_URL:base}}).postizStatus()).configured,false);
+assert.equal((await client.waStatus()).configured,false);
+console.log(JSON.stringify({actual_connector:true,disabled_channel_mapped:true,other_organization_hidden:true,invalid_key_rejected:true,publishing_disabled:true}));
+"""
+                api_env["LITE_FIXTURE_ORG"] = fixture_org
+                p = docker("exec", "-e", "LITE_FIXTURE_API_KEY", "-e", "LITE_FIXTURE_ORG", AP,
+                           "node", "--input-type=module", "-e", connector_js, env=api_env, timeout=40, check=False)
+                if p.returncode:
+                    raise RuntimeError("Actual connector: " + redact((p.stderr+"\n"+p.stdout).strip())[-2500:])
+                result["actual_connector_contract"] = json.loads(p.stdout.strip().splitlines()[-1])
         finally:
+            if os.environ.get("LITE_BENCH_CONNECTOR_PATH"):
+                app_sql("""DELETE FROM "Integration" WHERE "organizationId" IN ('"""+fixture_org+"','"+fixture_org+"-other')")
+                app_sql("""DELETE FROM "Organization" WHERE "id"='"""+fixture_org+"-other'")
             app_sql("""DELETE FROM "Organization" WHERE "id"='"""+fixture_org+"'")
         if any(app_sql('SELECT count(*) FROM "'+table+'"') != "0" for table in ("Post","Integration","Organization","User")):
             raise RuntimeError("Public API fixture did not restore empty database")
@@ -514,7 +560,7 @@ main().catch(e=>{console.error(e.message);process.exitCode=1});
             p = docker("inspect", "--format", '{{index .Config.Labels "com.contentos.lite.v4-headless"}}',
                        name, check=False)
             if p.returncode == 0 and p.stdout.strip() == TOKEN:
-                docker("rm", "-f", name, check=False)
+                docker("rm", "-fv", name, check=False)
             p = docker("container", "inspect", name, check=False)
             clean &= p.returncode != 0 and "No such" in p.stderr
         if made_pg_volume:
