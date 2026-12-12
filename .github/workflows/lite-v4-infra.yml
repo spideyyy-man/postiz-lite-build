@@ -1,0 +1,26 @@
+name: Postiz Lite V4 isolated infrastructure checks
+on:
+  push:
+    branches: [lite-v4-infra-bench]
+    paths:
+      - '.github/workflows/lite-v4-infra.yml'
+      - 'var/content-os-lite/cloud-infra-check.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-infra:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Benchmark disposable Redis and PostgreSQL
+        run: python3 var/content-os-lite/cloud-infra-check.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lite-v4-infra-results
+          path: lite-v4-infra-results.json
+          retention-days: 7
