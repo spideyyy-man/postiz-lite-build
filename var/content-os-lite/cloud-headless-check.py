@@ -20,9 +20,11 @@ AP = NET + "-app"
 SC = NET + "-schema"
 APP_LIMIT = 2048
 PROFILE = os.environ.get("LITE_BENCH_PROFILE", "baseline")
-if PROFILE not in ("baseline", "node-memory"):
+if PROFILE not in ("baseline", "node-memory", "node-memory-disk-pg"):
     raise ValueError("Unknown benchmark profile")
 LABEL = "com.contentos.lite.v4-headless=" + TOKEN
+PG_VOLUME = NET + "-pgdata"
+DISK_PG = PROFILE == "node-memory-disk-pg"
 PG_LIMIT = 512
 TS_LIMIT = 1024
 ADDRESS = "temporal:7233"
@@ -111,6 +113,9 @@ def main():
     env["JWT_SECRET"] = secrets.token_hex(32)
     SYNTHETIC_SECRETS.extend([env["POSTGRES_PASSWORD"], env["POSTGRES_PWD"], env["APP_PASSWORD"], env["JWT_SECRET"]])
     made_network = False
+    made_pg_volume = False
+    result["postgres_storage"] = "named-volume" if DISK_PG else "tmpfs"
+    result["postgres_shared_buffers_mib"] = 32 if DISK_PG else 64
     stage = "pull"
     try:
         pull(POSTGRES)
@@ -121,13 +126,19 @@ def main():
         docker("network", "create", "--internal", "--label", LABEL, NET)
         made_network = True
         stage = "postgres"
+        if DISK_PG:
+            docker("volume", "create", "--label", LABEL, PG_VOLUME)
+            made_pg_volume = True
+            pg_storage = ["--mount", "type=volume,source="+PG_VOLUME+",target=/var/lib/postgresql/data"]
+        else:
+            pg_storage = ["--tmpfs", "/var/lib/postgresql/data:rw,size=512m"]
         docker("run", "-d", "--name", PG, "--label", LABEL, "--network", NET,
                "--network-alias", "postgres", "--pull=never", "--restart=no",
                "--memory", "512m", "--memory-swap", "512m", "--cpus", "0.75",
                "--shm-size", "64m", "--pids-limit", "128",
-               "--tmpfs", "/var/lib/postgresql/data:rw,size=512m",
+               *pg_storage,
                "-e", "POSTGRES_USER=lite_admin", "-e", "POSTGRES_PASSWORD", "-e", "PGPASSWORD",
-               POSTGRES, "postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=100", env=env)
+               POSTGRES, "postgres", "-c", "shared_buffers="+str(result["postgres_shared_buffers_mib"])+"MB", "-c", "max_connections=100", env=env)
         result["postgres_ready_seconds"] = wait_ready(
             ["exec", PG, "psql", "-h", "127.0.0.1", "-U", "lite_admin", "-d", "postgres", "-Atqc", "SELECT 1"],
             lambda out: out.strip() == "1")
@@ -245,7 +256,7 @@ process.exit(r.status??1);
             "CONTENT_OS_LITE_MCP": "off", "CONTENT_OS_LITE_QUEUE_HEALTH": "true",
             "WORKER_CONCURRENCY_DIVIDER": "1",
         }
-        if PROFILE == "node-memory":
+        if PROFILE in ("node-memory", "node-memory-disk-pg"):
             # Experiment only: old-space ceiling per Node process; not a total memory cap.
             app_settings.update(NODE_OPTIONS="--max-old-space-size=512", MALLOC_ARENA_MAX="2")
         result["tuning"] = {k:app_settings[k] for k in ("NODE_OPTIONS", "MALLOC_ARENA_MAX") if k in app_settings}
@@ -358,6 +369,13 @@ process.exit(r.status??1);
                 docker("rm", "-f", name, check=False)
             p = docker("container", "inspect", name, check=False)
             clean &= p.returncode != 0 and "No such" in p.stderr
+        if made_pg_volume:
+            owner = docker("volume", "inspect", "--format", '{{index .Labels "com.contentos.lite.v4-headless"}}', PG_VOLUME, check=False)
+            if owner.returncode == 0 and owner.stdout.strip() == TOKEN:
+                docker("volume", "rm", PG_VOLUME, check=False)
+            probe = docker("volume", "inspect", PG_VOLUME, check=False)
+            result["postgres_volume_cleanup_verified"] = probe.returncode != 0 and "no such volume" in probe.stderr.lower()
+            clean &= result["postgres_volume_cleanup_verified"]
         if made_network:
             docker("network", "rm", NET, check=False)
             p = docker("network", "inspect", NET, check=False)
