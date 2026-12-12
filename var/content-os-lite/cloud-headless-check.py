@@ -331,6 +331,53 @@ process.exit(r.status??1);
                    lambda out: json.loads(out).get("status") == "ok", seconds=30)
         wait_ready(http_command(3002, "/health/queues", 200), pollers_ready, seconds=90)
         result["post_sample_health_verified"] = True
+        stage = "real_worker_fixture"
+        # Actual Postiz workflow and DB-backed activity; never create a publishing
+        # account or post. The maintenance sweep is safe on a verified empty DB.
+        if any(app_sql('SELECT count(*) FROM "'+table+'"') != "0" for table in ("Post","Integration","Organization","User")):
+            raise RuntimeError("Worker fixture requires an empty application database")
+        fixture_js = r"""
+const {Connection, Client}=require('@temporalio/client');
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function main(){
+  const connection=await Connection.connect({address:process.env.TEMPORAL_ADDRESS});
+  const client=new Client({connection,namespace:process.env.TEMPORAL_NAMESPACE||'default'});
+  let handle;
+  try{
+    handle=await client.workflow.start('missingPostWorkflow',{
+      taskQueue:'main', workflowId:'lite-v4-worker-fixture-'+process.argv[1],
+      workflowExecutionTimeout:'5 minutes', args:[]
+    });
+    const deadline=Date.now()+60000;
+    let activity=false,timer=false;
+    while(Date.now()<deadline){
+      const events=(await handle.fetchHistory()).events||[];
+      const scheduled=events.find(e=>e.activityTaskScheduledEventAttributes?.activityType?.name==='searchForMissingThreeHoursPosts');
+      activity=!!scheduled&&events.some(e=>e.activityTaskCompletedEventAttributes&&
+        String(e.activityTaskCompletedEventAttributes.scheduledEventId)===String(scheduled.eventId));
+      timer=events.some(e=>!!e.timerStartedEventAttributes);
+      if(activity&&timer)break;
+      await sleep(1500);
+    }
+    if(!activity||!timer)throw new Error('Postiz maintenance activity or durable timer not observed');
+    console.log(JSON.stringify({activity_completed:true,durable_timer_started:true}));
+  }finally{
+    try{if(handle)await handle.terminate('Disposable worker acceptance fixture complete')}
+    finally{await connection.close()}
+  }
+}
+main().catch(e=>{console.error(e.message);process.exitCode=1});
+"""
+        p = docker("exec", "-w", "/app", AP, "node", "-e", fixture_js, TOKEN, timeout=100, check=False)
+        if p.returncode:
+            raise RuntimeError("Actual Postiz worker fixture: " + redact((p.stderr+"\\n"+p.stdout).strip())[-2500:])
+        fixture = json.loads(p.stdout.strip().splitlines()[-1])
+        if fixture != {"activity_completed": True, "durable_timer_started": True}:
+            raise RuntimeError("Unexpected worker fixture result")
+        if any(app_sql('SELECT count(*) FROM "'+table+'"') != "0" for table in ("Post","Integration","Organization","User")):
+            raise RuntimeError("Worker fixture unexpectedly modified publishing records")
+        result["real_worker_fixture"] = fixture
+        result["no_publishing_records_verified"] = True
         result["workflow_recovery"] = None  # Separately verified by the Temporal benchmark.
         result["status"] = "passed"
     except Exception as exc:
