@@ -26,7 +26,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Test memory-tuned headless runtime and restart recovery
+      - name: Test optimized runtime, recovery and authenticated API contract
         env:
           LITE_BENCH_PROFILE: ${{ matrix.profile }}
         run: python3 var/content-os-lite/cloud-headless-check.py
