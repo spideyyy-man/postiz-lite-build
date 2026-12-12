@@ -233,7 +233,10 @@ process.exit(r.status??1);
                     "const t=await r.text();console.log(t);if(r.status!=="+str(status)+")process.exitCode=1"
                     "}).catch(e=>{console.error(e.message);process.exitCode=1})")
             return ["exec", AP, "node", "-e", code]
-        stage = "backend_readiness"
+        stage = "backend_direct_readiness"
+        result["backend_direct_ready_seconds"] = wait_ready(http_command(3000, "/docs-json", 200),
+            lambda out: isinstance(json.loads(out).get("paths"), dict) and bool(json.loads(out)["paths"]), seconds=180)
+        stage = "backend_proxy_readiness"
         result["backend_ready_seconds"] = wait_ready(http_command(5000, "/api/docs-json", 200),
             lambda out: isinstance(json.loads(out).get("paths"), dict) and bool(json.loads(out)["paths"]), seconds=180)
         result["headless_root_verified"] = wait_ready(http_command(5000, "/", 503),
@@ -267,6 +270,22 @@ process.exit(r.status??1);
         result["error"] = type(exc).__name__ + ": " + redact(str(exc))
         result["container_states"] = list(report_logs())
         result["diagnostics"] = {}
+        # Preserve startup output: repeated proxy errors previously displaced the root cause.
+        app_log = docker("logs", AP, check=False, timeout=15)
+        if app_log.returncode == 0:
+            log = redact(app_log.stdout + "\n" + app_log.stderr)
+            filtered = [line for line in log.splitlines() if not ("connecting to upstream" in line or "GET /api/docs-json" in line)]
+            result["app_startup_log"] = "\n".join(filtered[:100])[:18000]
+            result["app_latest_log"] = "\n".join(filtered[-100:])[-18000:]
+        result["diagnostic_probes"] = {}
+        for port, route, key in [(3000,"/docs-json","backend"), (3002,"/health/status","orchestrator"), (5000,"/","nginx")]:
+            js = ("fetch(\'http://127.0.0.1:"+str(port)+route+"\',{signal:AbortSignal.timeout(3000)}).then(r=>console.log(r.status)).catch(e=>{console.log(e.cause?.code||e.message);process.exitCode=1})")
+            p = docker("exec", AP, "node", "-e", js, check=False, timeout=8)
+            result["diagnostic_probes"][key] = redact((p.stdout + "\n" + p.stderr).strip())[-500:]
+        try:
+            result["failure_resource_sample"] = {k:stats(n) for k,n in (("app",AP),("postgres",PG),("temporal",TS),("redis",RD))}
+        except Exception:
+            pass
         for name in (PG, TS, RD, AP, SC):
             p = docker("logs", "--tail", "40", name, check=False)
             if p.returncode == 0:
