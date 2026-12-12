@@ -56,7 +56,9 @@ def canonical(ref):
     return repo, digest
 
 def pull(ref):
-    docker("pull", "--platform", "linux/amd64", ref, timeout=300)
+    p = docker("pull", "--platform", "linux/amd64", ref, timeout=300, check=False)
+    if p.returncode:
+        raise RuntimeError("Pinned image pull failed for "+ref+": "+redact(p.stderr.strip())[-1500:])
     image = json.loads(docker("image", "inspect", ref).stdout)[0]
     if not (image["Os"] == "linux" and image["Architecture"] == "amd64"
             and any(canonical(r) == canonical(ref) for r in image.get("RepoDigests", []))):
