@@ -1,0 +1,26 @@
+name: Postiz Lite V4 Temporal integration
+on:
+  push:
+    branches: [lite-v4-infra-bench]
+    paths:
+      - '.github/workflows/lite-v4-temporal.yml'
+      - 'var/content-os-lite/cloud-temporal-check.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  temporal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test pinned Temporal with fresh PostgreSQL schema and restart recovery
+        run: python3 var/content-os-lite/cloud-temporal-check.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lite-v4-temporal-results
+          path: lite-v4-temporal-results.json
+          retention-days: 7
