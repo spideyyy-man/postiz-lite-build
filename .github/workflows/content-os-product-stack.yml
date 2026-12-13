@@ -1,0 +1,92 @@
+name: Content OS integrated product stack acceptance
+on:
+  push:
+    branches: [lite-v4-infra-bench]
+    paths:
+      - '.github/workflows/content-os-product-stack.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: read
+jobs:
+  product-stack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Fetch pinned workspace and installer candidate
+        uses: actions/checkout@v4
+        with:
+          repository: spideyyy-man/Auto-Post
+          ref: f0131e1abee234c763264b877bb17ab17ef53b4c
+          persist-credentials: false
+      - name: Authenticate to read existing custom Postiz Lite image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build workspace and generate local test credentials
+        run: |
+          docker build -t ghcr.io/spideyyy-man/content-os-workspace:preview-0.1 .
+          umask 077
+          docker run --rm --entrypoint node -v "$PWD/docker/product:/setup:ro" ghcr.io/spideyyy-man/content-os-workspace:preview-0.1 /setup/generate-env.cjs > docker/product/.env
+          python3 -c 'import secrets; print("POSTIZ_API_KEY="+secrets.token_hex(32))' >> docker/product/.env
+      - name: Start the integrated services
+        working-directory: docker/product
+        run: |
+          docker compose config --quiet
+          docker compose pull postgres redis temporal temporal-init postiz-schema postiz openwa
+          docker compose up -d --pull never
+      - name: Test full Postiz UI, private workspace connector and unlinked OpenWA
+        working-directory: docker/product
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, re, subprocess, time, urllib.request, urllib.error
+          def wait(fn, label, seconds=240):
+              deadline=time.monotonic()+seconds
+              while time.monotonic()<deadline:
+                  try:
+                      result=fn()
+                      if result: return result
+                  except (OSError, ValueError, KeyError, AssertionError): pass
+                  time.sleep(3)
+              raise RuntimeError(label+' did not become ready')
+          def get(url,headers=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers=headers or {}),timeout=10) as r:
+                  return r.read().decode()
+          def obj(url,headers=None): return json.loads(get(url,headers))
+          postiz='http://127.0.0.1:4017'
+          wait(lambda: bool(obj(postiz+'/api/docs-json').get('paths')),'Postiz API')
+          page=wait(lambda: get(postiz+'/'),'Postiz frontend')
+          assert '<html' in page.lower() and 'Headless lab' not in page
+          key=next(l.split('=',1)[1].strip() for l in open('.env') if l.startswith('POSTIZ_API_KEY='))
+          assert re.fullmatch('[a-f0-9]{64}',key)
+          sql="""INSERT INTO "Organization" ("id","name","apiKey","updatedAt") VALUES ('product-test-org','Synthetic test organization','"""+key+"""',CURRENT_TIMESTAMP);
+          INSERT INTO "Integration" ("id","internalId","organizationId","name","providerIdentifier","type","token","disabled","updatedAt") VALUES ('product-test-channel','product-test-channel','product-test-org','Synthetic channel','linkedin','social','not-a-provider-token',true,CURRENT_TIMESTAMP);"""
+          subprocess.run(['docker','compose','exec','-T','postgres','psql','-U','lite_admin','-d','lite_postiz','-v','ON_ERROR_STOP=1'],input=sql,text=True,stdout=subprocess.DEVNULL,check=True)
+          base='http://127.0.0.1:4517'
+          token=wait(lambda: re.search(r"const T='([a-f0-9]+)'",get(base)).group(1),'workspace')
+          def state(): return obj(base+'/api/local-publishers',{'x-token':token})
+          s=wait(lambda: (v if (v:=state())['postiz']['state']=='connected' else None),'workspace to actual Postiz')
+          assert s['postiz']['deployment']=='lite' and s['postiz']['publishing'] is False
+          assert len(s['postiz']['channels'])==1 and s['postiz']['channels'][0]['id']=='product-test-channel' and s['postiz']['channels'][0]['disabled']
+          # Do not log /health payloads: they may contain a session-pairing QR.
+          s=wait(lambda: (v if (v:=state())['whatsapp']['state']=='not-ready' else None),'unlinked OpenWA',300)
+          assert s['whatsapp']['configured'] and not s['whatsapp']['sending']
+          for route in ['/api/send','/api/whatsapp/confirm']:
+              req=urllib.request.Request(base+route,data=b'{}',headers={'x-token':token,'content-type':'application/json'})
+              try: urllib.request.urlopen(req,timeout=10); raise AssertionError('Live action was not blocked')
+              except urllib.error.HTTPError as e: assert e.code==409
+          print('PASS: full frontend, actual Postiz connector, isolated synthetic channel, unlinked OpenWA, no sending')
+          PY
+      - name: Record service status and resource footprint
+        working-directory: docker/product
+        if: always()
+        run: |
+          docker compose ps -a
+          docker stats --no-stream
+      - name: Remove only isolated cloud test stack
+        working-directory: docker/product
+        if: always()
+        run: |
+          docker compose down -v
+          docker logout ghcr.io
