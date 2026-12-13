@@ -84,6 +84,8 @@ jobs:
         run: |
           docker compose ps -a
           docker stats --no-stream
+          docker compose logs --no-color --tail=60 openwa | python3 -c 'import sys,re; s=sys.stdin.read(); print("\n".join(line[:600] for line in s.splitlines() if re.search(r"error|failed|exception|cannot|invalid|not found|permission|unsupported|npm ERR|usage:",line,re.I) and not re.search(r"qr|token|secret|api.key|password|session.data",line,re.I)))'
+          docker inspect --format '{{json .State.Health}}' "$(docker compose ps -q workspace)" | python3 -c 'import json,sys; v=json.load(sys.stdin); print("Workspace health:",v.get("Status"),"exit codes:",[x.get("ExitCode") for x in v.get("Log",[])])'
       - name: Remove only isolated cloud test stack
         working-directory: docker/product
         if: always()
