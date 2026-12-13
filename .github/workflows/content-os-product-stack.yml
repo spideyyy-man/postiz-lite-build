@@ -17,7 +17,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: spideyyy-man/Auto-Post
-          ref: 1ccacfcf7a1562f8797e8b40fece5dae70c62375
+          ref: 2c82b7671abe429ff77e80f9e794701237af8319
           persist-credentials: false
       - name: Authenticate to read existing custom Postiz Lite image
         env:
@@ -35,6 +35,7 @@ jobs:
           docker compose config --quiet
           docker compose pull postgres redis temporal temporal-init postiz-schema postiz
           docker compose up -d --pull never
+          docker compose --profile second-account up -d --pull never openwa-second
       - name: Test full Postiz UI, private workspace connector and unlinked OpenWA
         working-directory: docker/product
         shell: bash
@@ -99,6 +100,12 @@ jobs:
               cid=subprocess.check_output(['docker','compose','ps','-q','workspace'],text=True).strip()
               return subprocess.check_output(['docker','inspect','--format','{{.State.Health.Status}}',cid],text=True).strip()=='healthy'
           wait(workspace_healthy,'workspace health',90)
+          def two_sessions():
+              rows=obj(base+'/api/whatsapp/rules',{'x-token':token})['accounts']
+              return rows if len(rows)==2 and all(r['state']=='not-ready' and not r['sending'] for r in rows) else None
+          rows=wait(two_sessions,'two independent unlinked OpenWA sessions',180)
+          assert rows[0]['dashboard']!=rows[1]['dashboard']
+          print('PASS: two separate OpenWA sessions, no account data or sending enabled')
           print('PASS: full frontend, actual Postiz connector, isolated synthetic channel, unlinked OpenWA, healthy workspace, no sending')
           PY
       - name: Package validated integrated product
@@ -125,5 +132,5 @@ jobs:
         working-directory: docker/product
         if: always()
         run: |
-          docker compose down -v
+          docker compose --profile second-account down -v
           docker logout ghcr.io
