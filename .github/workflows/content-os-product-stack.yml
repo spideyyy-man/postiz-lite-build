@@ -17,7 +17,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: spideyyy-man/Auto-Post
-          ref: f0131e1abee234c763264b877bb17ab17ef53b4c
+          ref: 87dde78870102c2f6d113909aba76c6b14a8151d
           persist-credentials: false
       - name: Authenticate to read existing custom Postiz Lite image
         env:
@@ -26,6 +26,7 @@ jobs:
       - name: Build workspace and generate local test credentials
         run: |
           docker build -t ghcr.io/spideyyy-man/content-os-workspace:preview-0.1 .
+          docker build -f docker/product/Dockerfile.openwa -t content-os/openwa:5.13.0 docker/product
           umask 077
           docker run --rm --entrypoint node -v "$PWD/docker/product:/setup:ro" ghcr.io/spideyyy-man/content-os-workspace:preview-0.1 /setup/generate-env.cjs > docker/product/.env
           python3 -c 'import secrets; print("POSTIZ_API_KEY="+secrets.token_hex(32))' >> docker/product/.env
@@ -33,7 +34,7 @@ jobs:
         working-directory: docker/product
         run: |
           docker compose config --quiet
-          docker compose pull postgres redis temporal temporal-init postiz-schema postiz openwa
+          docker compose pull postgres redis temporal temporal-init postiz-schema postiz
           docker compose up -d --pull never
       - name: Test full Postiz UI, private workspace connector and unlinked OpenWA
         working-directory: docker/product
@@ -76,7 +77,11 @@ jobs:
               req=urllib.request.Request(base+route,data=b'{}',headers={'x-token':token,'content-type':'application/json'})
               try: urllib.request.urlopen(req,timeout=10); raise AssertionError('Live action was not blocked')
               except urllib.error.HTTPError as e: assert e.code==409
-          print('PASS: full frontend, actual Postiz connector, isolated synthetic channel, unlinked OpenWA, no sending')
+          def workspace_healthy():
+              cid=subprocess.check_output(['docker','compose','ps','-q','workspace'],text=True).strip()
+              return subprocess.check_output(['docker','inspect','--format','{{.State.Health.Status}}',cid],text=True).strip()=='healthy'
+          wait(workspace_healthy,'workspace health',90)
+          print('PASS: full frontend, actual Postiz connector, isolated synthetic channel, unlinked OpenWA, healthy workspace, no sending')
           PY
       - name: Record service status and resource footprint
         working-directory: docker/product
