@@ -17,7 +17,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: spideyyy-man/Auto-Post
-          ref: 87dde78870102c2f6d113909aba76c6b14a8151d
+          ref: 9b3c57e3fd11c56077c8d838f7de897b9160b217
           persist-credentials: false
       - name: Authenticate to read existing custom Postiz Lite image
         env:
@@ -83,6 +83,18 @@ jobs:
           wait(workspace_healthy,'workspace health',90)
           print('PASS: full frontend, actual Postiz connector, isolated synthetic channel, unlinked OpenWA, healthy workspace, no sending')
           PY
+      - name: Package validated integrated product
+        working-directory: docker/product
+        run: |
+          bash pack-release.sh "$RUNNER_TEMP/content-os-product"
+          du -h "$RUNNER_TEMP/content-os-product/content-os-product-images.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: content-os-product-0.1-linux-amd64
+          path: ${{ runner.temp }}/content-os-product/
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
       - name: Record service status and resource footprint
         working-directory: docker/product
         if: always()
